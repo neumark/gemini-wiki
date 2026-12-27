@@ -1,66 +1,136 @@
 # Gemini OKF Wiki
 
-A low-friction personal knowledge base powered by **Gemini Web Skills**, **Google Drive** (as a zero-friction persistence layer), **Git / GitHub** (for real version control), and **Open Knowledge Format (OKF) v0.3**.
+Gemini saves wiki entries as Google Keep notes labeled `okf-wiki`. A Python
+exporter copies those notes into `wiki/` as Open Knowledge Format (OKF) v0.3
+Markdown files. Git tracks the changes, and immediately.run displays the wiki.
 
-Designed so a non-technical user can simply chat with Gemini on the web, while a tiny Python cron job mirrors changes (including folder reorganizations and renames) from Google Drive into a private GitHub repository every 30 minutes.
+## Set up Gemini and Google Keep
 
-## How It Works
+1. Connect Google Keep to Gemini using the account that will own the wiki.
+2. In Gemini Web, open **Customize → Skills** and add
+   [the wiki curator skill](skills/okf-wiki-curator/SKILL.md) as `okf-wiki-curator`.
+3. Ask Gemini to “save this to our wiki” and check that the new note has the
+   `okf-wiki` label in Keep.
 
-1. **Chat:** The user has conversations in Gemini Web with the `okf-wiki-curator` Skill installed.
-2. **Persist:** When prompted (e.g., *"save this to our wiki"*), Gemini writes or reorganizes OKF v0.3 Markdown files inside a dedicated Google Drive folder.
-3. **Mirror:** Every 30 minutes, `sync/sync_drive_to_git.py` pulls the current Drive folder tree into `knowledge/`, regenerates `knowledge/index.md`, validates OKF v0.3 frontmatter, and commits/pushes any changes to GitHub.
-4. **Browse:** The user opens the private repository in **immediately.run** (presentation mode) using their GitHub login to read the wiki cleanly.
+## Install the exporter
 
-## Setup Guide
-
-### Step 1: Create Your Private Wiki Repo
-Use this repository as a template (or clone and push to a new **private** GitHub repository). All mechanics (`sync/`, `skills/`) live alongside your `knowledge/` directory.
-
-### Step 2: Set Up Google Drive Persistence
-1. Create an empty folder in the user's Google Drive named `knowledge-wiki`.
-2. Copy the folder ID from the browser URL (`https://drive.google.com/drive/folders/<FOLDER_ID>`).
-3. In Google Cloud Console:
-   - Create a project and enable the **Google Drive API**.
-   - Create a **Service Account** and download its JSON key file (store it safely on your server, **never** commit it to Git).
-4. Share the `knowledge-wiki` Drive folder with the Service Account's `client_email` as **Viewer**.
-
-### Step 3: Install the Gemini Web Skill
-1. Open Gemini Web → **Customize** → **Skills**.
-2. Upload `skills/okf-wiki-curator/SKILL.md` (or paste its contents when creating a new skill named `okf-wiki-curator`).
-3. Ensure Google Drive is connected in the user's Gemini settings.
-
-### Step 4: Configure the Server Sync Script
-Clone your private repo onto the server with push access (SSH deploy key recommended), then install dependencies:
+Create a private copy of this repository before exporting personal notes.
+Use Python 3.10 or later. From the repository root, create
+the virtual environment and install the dependencies. If you already have both
+Keep credentials in `.env`, skip ahead to [scheduled exports](#scheduled-exports).
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
+./setup.sh --venv-only
+source venv/bin/activate
 ```
 
-Edit `.env` with your values:
-- `DRIVE_ROOT_FOLDER_ID`: The folder ID from Step 2.
-- `GOOGLE_APPLICATION_CREDENTIALS`: Path to the Service Account JSON key.
-- `REPO_DIR`: Absolute path to the cloned private repo.
+## Set up the Google Keep master token
 
-Test it manually once:
+**Treat both tokens like passwords.** The [gkeepapi authentication guide](https://gkeepapi.readthedocs.io/en/latest/#authenticating)
+warns that a master token grants full account access. The `okf-wiki` label
+only filters which notes the exporter writes. Never commit tokens, paste them
+into chat, or include them in a shell command.
+
+### 1. Get the OAuth token
+
+1. Open [Google Embedded Setup](https://accounts.google.com/EmbeddedSetup)
+   in a Chrome incognito window and sign in with your Keep account.
+2. Click **I agree**. You can continue even if the page keeps loading.
+3. Open Chrome DevTools (⌘⌥I on macOS) and go to
+   **Application → Storage → Cookies → https://accounts.google.com**.
+4. Copy the **Value** of the `oauth_token` cookie.
+
+### 2. Exchange it for a master token
+
+Replace `you@example.com` with the same account you used in Chrome. Run the
+following block in the activated environment. Paste the cookie value at the
+hidden prompt and press Return. The shell captures the master token without
+displaying it.
+
 ```bash
-source .venv/bin/activate
-python sync/sync_drive_to_git.py
+export GKEEP_EMAIL='you@example.com'
+GKEEP_MASTER_TOKEN=$(python3 -c '
+import getpass
+import os
+import gpsoauth
+
+response = gpsoauth.exchange_token(
+    os.environ["GKEEP_EMAIL"],
+    getpass.getpass("OAuth token: "),
+    "0123456789abcdef",
+)
+if not response.get("Token"):
+    raise SystemExit(response.get("Error", "Token exchange failed"))
+print(response["Token"])
+') && export GKEEP_MASTER_TOKEN
 ```
 
-### Step 5: Schedule with Cron (Every 30 Minutes)
-Run `crontab -e` and add:
+This uses [gpsoauth](https://github.com/simon-weber/gpsoauth), installed with
+`gkeepapi`. You can reuse the master token across exports. The variables above
+last only for this shell session. For future sessions, store the master token
+in a password manager such as macOS Keychain and load it into
+`GKEEP_MASTER_TOKEN` before running the exporter.
 
-```cron
-*/30 * * * * cd /path/to/your-private-wiki && .venv/bin/python sync/sync_drive_to_git.py >> /var/log/okf-wiki-sync.log 2>&1
+Alternatively, the exporter automatically reads `.env` beside this README.
+This optional file is ignored by Git but stores credentials in plain text.
+Restrict access with `chmod 600 .env`. Replace the placeholders locally.
+
+```dotenv
+GKEEP_EMAIL=you@example.com
+GKEEP_MASTER_TOKEN=your-master-token
 ```
 
-### Step 6: Bookmark the Wiki for Reading
-Open the private repo in `immediately.run` using the user's GitHub credentials in **presentation mode**, and bookmark that URL.
+Command-line options take precedence over shell variables, which take
+precedence over `.env`. If you only store the token, pass `--email` when
+running the exporter.
 
-## Notes on OKF v0.3
-- Every concept file uses YAML frontmatter with a required `type` field.
-- Non-concept Markdown files without `type` (like `README.md` and `SKILL.md`) are automatically skipped by OKF consumers.
-- `knowledge/index.md` declares `okf_version: "0.3"` and is automatically refreshed on sync.
+## Scheduled exports
+
+Set both `GKEEP_EMAIL` and `GKEEP_MASTER_TOKEN` in the repository's `.env`
+so cron can authenticate without your interactive shell. Run as your own user.
+
+```bash
+./setup.sh
+```
+
+Setup creates or reuses `venv/`, installs dependencies, and adds a job to
+your user crontab at minutes 0 and 30 of each hour. Rerunning setup updates
+the entry for this checkout and preserves other jobs. The job writes to
+`wiki/` locally and logs to `venv/keep-sync.log`. Review changes before
+committing and pushing. To stop scheduled exports, use `crontab -e` and
+remove the line ending in `# gemini-wiki-keep` followed by this checkout's path.
+
+## Export and review notes
+
+With both values set in the shell or `.env`, run the exporter from the
+repository root and review the changed and new files.
+
+```bash
+venv/bin/python sync/keep_to_git.py
+git status --short -- wiki/
+git diff -- wiki/
+```
+
+Each note's `path` field is relative to `wiki/`. Without a path, the exporter
+derives a filename from the title under `notes/` or `archive/`. Renaming a
+note, changing its path, or removing its label can leave old files behind.
+Check for stale files and inspect new files separately before committing.
+The default command leaves committing and pushing to you. The optional
+`--commit` and `--push` flags stage all changes in the checkout, including
+unrelated files. Check your remote and working tree before using them.
+
+When you're finished, run `unset GKEEP_MASTER_TOKEN` to clear the token
+from the current shell.
+
+## Read the wiki
+
+After pushing to your private repository, replace `OWNER`, `REPOSITORY`, and
+`BRANCH` in the following URL and open it with a GitHub account that has
+access to the repository.
+
+```text
+https://immediately.run/present/github/OWNER/REPOSITORY/BRANCH/bundle/wiki
+```
+
+The standalone immediately.run bundle in `wiki/` lists notes alphabetically
+on [the homepage](wiki/home.mdx).
