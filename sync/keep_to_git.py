@@ -6,10 +6,13 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -97,7 +100,9 @@ def extract_frontmatter_and_body(raw_text: str) -> tuple[dict[str, Any], str]:
     return meta, body
 
 
-def render_okf_markdown(note: KeepNote, meta: dict[str, Any], body: str, rel_path: str) -> str:
+def render_okf_markdown(
+    note: KeepNote, meta: dict[str, Any], body: str, rel_path: str, *, include_id: bool = True,
+) -> str:
     title = str(meta.get("title") or note.title or "Untitled Note").strip()
     note_type = str(meta.get("type") or "note").strip()
     status = str(meta.get("status") or ("archived" if note.archived else "active")).strip()
@@ -121,6 +126,7 @@ def render_okf_markdown(note: KeepNote, meta: dict[str, Any], body: str, rel_pat
             tags.append(lbl_slug)
 
     fields = {
+        "keep_id": note.note_id,
         "type": note_type,
         "title": title,
         "status": status,
@@ -129,6 +135,8 @@ def render_okf_markdown(note: KeepNote, meta: dict[str, Any], body: str, rel_pat
         "tags": tags,
     }
     fields.update({key: value for key, value in meta.items() if key not in fields})
+    if not include_id:
+        del fields["keep_id"]
     header = yaml.safe_dump(fields, allow_unicode=True, sort_keys=False, width=float("inf"))
     markdown = f"---\n{header}---\n"
     return markdown + (f"\n{body.strip()}\n" if body.strip() else "")
@@ -151,12 +159,12 @@ def resolve_target_path(
         rel = f"{prefix}/{slug}.md"
 
     norm_rel = Path(rel).as_posix()
-    if not (base_dir / norm_rel).resolve().is_relative_to(base_dir.resolve()):
+    if ".." in Path(rel).parts or (base_dir / norm_rel).resolve() != base_dir.resolve() / norm_rel:
         raise ValueError(f"Note path outside wiki: {norm_rel}")
     if norm_rel in used_paths:
-        short_hash = hashlib.sha256(note.note_id.encode("utf-8")).hexdigest()[:6]
-        p = Path(norm_rel)
-        norm_rel = p.with_name(f"{p.stem}-{short_hash}{p.suffix}").as_posix()
+        norm_rel = collision_path(norm_rel, note.note_id)
+        if norm_rel in used_paths:
+            raise ValueError(f"Path already in use: {norm_rel}")
 
     used_paths.add(norm_rel)
     return base_dir / norm_rel, norm_rel
@@ -177,6 +185,8 @@ def load_notes_from_gkeepapi(email: str, master_token: str | None) -> list[KeepN
 
     notes: list[KeepNote] = []
     for n in keep.all():
+        if n.trashed:
+            continue
         labels = [lbl.name for lbl in n.labels.all()]
         body = n.text or ""
         if hasattr(n, "items") and n.items:
@@ -196,6 +206,212 @@ def load_notes_from_gkeepapi(email: str, master_token: str | None) -> list[KeepN
             )
         )
     return notes
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def collision_path(path: str, note_id: str) -> str:
+    p = Path(path)
+    return p.with_name(f"{p.stem}-{digest(note_id.encode())[:6]}{p.suffix}").as_posix()
+
+
+@dataclasses.dataclass
+class Snapshot:
+    path: str
+    source_path: str
+    keep_hash: str
+    git_hash: str
+
+
+def load_manifest(path: Path) -> dict[str, Snapshot]:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlinked manifest: {path}")
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        if data["version"] != 1:
+            raise ValueError(f"Unsupported manifest version in {path}")
+        state = {key: Snapshot(**value) for key, value in data["notes"].items()}
+        for entry in state.values():
+            if not all(isinstance(v, str) and v for v in dataclasses.astuple(entry)):
+                raise ValueError(f"Invalid manifest entry in {path}")
+        return state
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"Invalid manifest: {path}") from exc
+
+
+def atomic_write(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(content)
+        Path(tmp.name).replace(path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+@dataclasses.dataclass
+class Article:
+    path: str
+    content: bytes
+
+
+def index_articles(root: Path) -> tuple[dict[str, Article], dict[bytes, list[Article]]]:
+    """Index by actual location. An article's path field may be stale after a move."""
+    articles: dict[str, Article] = {}
+    legacy: dict[bytes, list[Article]] = defaultdict(list)
+    for path in root.rglob("*.md"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        article = Article(path.relative_to(root).as_posix(), path.read_bytes())
+        match = re.match(rb"\A---\r?\n(.*?)^---\r?$", article.content, re.M | re.S)
+        if not match:
+            continue
+        fields = yaml.safe_load(match[1])
+        if not isinstance(fields, dict):
+            continue
+        if "keep_id" in fields:
+            note_id = str(fields["keep_id"])
+            if not fields["keep_id"] or note_id in articles:
+                raise ValueError(f"Empty or duplicate keep_id {note_id!r} in {article.path}")
+            articles[note_id] = article
+        elif "path" in fields or {"title", "type", "timestamp"} <= fields.keys():
+            legacy[article.content].append(article)
+    return articles, legacy
+
+
+def match_legacy(
+    notes: list[KeepNote], root: Path, legacy: dict[bytes, list[Article]],
+) -> dict[str, tuple[Article, str]]:
+    """Only migrate exact, one-to-one matches of the previous exporter's output."""
+    candidates: dict[str, list[tuple[Article, str]]] = defaultdict(list)
+    owners: dict[str, set[str]] = defaultdict(set)
+    for note in notes:
+        meta, body = extract_frontmatter_and_body(note.text)
+        _, preferred = resolve_target_path(note, meta, root, set())
+        # The old exporter assigned collision suffixes in Keep iteration order.
+        for rel in (preferred, collision_path(preferred, note.note_id)):
+            old = render_okf_markdown(note, meta, body, rel, include_id=False).encode()
+            for article in legacy.get(old, []):
+                candidates[note.note_id].append((article, rel))
+                owners[article.path].add(note.note_id)
+    return {
+        key: matches[0] for key, matches in candidates.items()
+        if len(matches) == 1 and len(owners[matches[0][0].path]) == 1
+    }
+
+
+def write_article(root: Path, article: Article | None, target: Path, rendered: bytes) -> None:
+    if not article or root / article.path != target:
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"Destination appeared during export: {target}")
+    if article:
+        old = root / article.path
+        if old.is_symlink() or old.read_bytes() != article.content:
+            raise ValueError(f"Article changed during export: {article.path}")
+        if old != target:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            old.rename(target)
+    atomic_write(target, rendered)
+
+
+def export_notes(
+    root: Path, notes: list[KeepNote], dry_run: bool, allow_new: set[str],
+) -> tuple[int, int]:
+    manifest = root / ".okf-sync.json"
+    state = load_manifest(manifest)
+    articles, legacy = index_articles(root)
+    incoming = {n.note_id: n for n in notes}
+    if len(incoming) != len(notes):
+        raise ValueError("Duplicate Keep IDs in export")
+    unknown = [n for n in notes if n.note_id not in articles and n.note_id not in state]
+    matches = match_legacy(unknown, root, legacy) if legacy else {}
+    unmatched = {a.path for group in legacy.values() for a in group} - {a.path for a, _ in matches.values()}
+    for path in sorted(unmatched):
+        print(f"Unmatched legacy article: {path}", file=sys.stderr)
+
+    conflicts = 0
+    writes: list[tuple[Article | None, Path, bytes]] = []
+
+    def conflict(note_id: str, reason: str) -> None:
+        nonlocal conflicts
+        conflicts += 1
+        print(f"Conflict {note_id}: {reason}", file=sys.stderr)
+
+    for key in sorted(state.keys() - incoming.keys()):
+        conflict(key, f"missing from Keep selection, retained {state[key].path}")
+
+    # Reserve both current and last-synced paths, including missing/moved articles.
+    used = {a.path for a in articles.values()} | {s.path for s in state.values()}
+    for article, original in matches.values():
+        used.update((article.path, original))
+
+    for key, note in sorted(incoming.items()):
+        previous = state.get(key)
+        article = articles.get(key)
+        source = dataclasses.replace(note, labels=sorted(note.labels))
+        keep_hash = digest(json.dumps(dataclasses.asdict(source), sort_keys=True).encode())
+        if previous:
+            if not article:
+                conflict(key, f"missing Markdown article (last seen at {previous.path})")
+                continue
+            if article.path != previous.path or digest(article.content) != previous.git_hash:
+                if keep_hash != previous.keep_hash:
+                    conflict(key, f"both Keep and Git changed: {article.path}")
+                else:
+                    print(f"Preserved Git changes: {article.path} ({key})")
+                continue
+            if keep_hash == previous.keep_hash:
+                continue
+
+        meta, body = extract_frontmatter_and_body(note.text)
+        _, preferred = resolve_target_path(note, meta, root, set())
+        if article and not previous:
+            # Manually adding an ID establishes identity only. Use Keep's
+            # rendering as the baseline so local differences stay protected.
+            baseline = render_okf_markdown(note, meta, body, preferred).encode()
+            state[key] = Snapshot(preferred, preferred, keep_hash, digest(baseline))
+            print(f"Index {key}: {article.path}")
+            continue
+
+        if key in matches:
+            article, rel = matches[key]
+            destination = article.path
+            action = "Migrate"
+        else:
+            if not article and unmatched and key not in allow_new:
+                conflict(key, f"review unmatched legacy articles before creating {preferred}")
+                continue
+            if previous and preferred == previous.source_path:
+                rel = previous.path
+            else:
+                _, rel = resolve_target_path(note, meta, root, used)
+            destination = rel
+            action = "Update" if previous else "Create"
+
+        rendered = render_okf_markdown(note, meta, body, rel).encode()
+        target = root / destination
+        if not article or destination != article.path:
+            if target.exists() or target.is_symlink():
+                conflict(key, f"destination exists: {destination}")
+                continue
+        if not article or article.content != rendered or article.path != destination:
+            print(f"{action} {key}: {destination}")
+            writes.append((article, target, rendered))
+        state[key] = Snapshot(rel, preferred, keep_hash, digest(rendered))
+
+    if not dry_run and state:
+        for article, target, rendered in writes:
+            write_article(root, article, target, rendered)
+        data = {"version": 1, "notes": {k: dataclasses.asdict(v) for k, v in state.items()}}
+        content = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+        if not manifest.exists() or manifest.read_bytes() != content:
+            atomic_write(manifest, content)
+    return len(writes), conflicts
 
 
 def git_commit_and_push(repo_dir: Path, message: str, push: bool) -> None:
@@ -242,6 +458,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         default="wiki",
         help="Subdirectory inside --repo-dir where mirrored notes are written (default: wiki).",
     )
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without writing or committing.")
+    parser.add_argument(
+        "--allow-new", action="append", default=[], metavar="ID",
+        help="Export this new Keep ID despite unmatched legacy articles (repeatable).",
+    )
     parser.add_argument(
         "--commit",
         action="store_true",
@@ -273,26 +494,18 @@ def main(argv: Iterable[str] | None = None) -> int:
     ]
 
     output_root = (args.repo_dir / args.target_subdir).resolve()
-    output_root.mkdir(parents=True, exist_ok=True)
+    try:
+        written, conflicts = export_notes(output_root, filtered_notes, args.dry_run, set(args.allow_new))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"Export failed: {exc}", file=sys.stderr)
+        return 1
 
-    used_paths: set[str] = set()
-    written_files: list[str] = []
-
-    for note in filtered_notes:
-        meta, body = extract_frontmatter_and_body(note.text)
-        target_file, rel_path = resolve_target_path(note, meta, output_root, used_paths)
-        target_file.parent.mkdir(parents=True, exist_ok=True)
-        rendered = render_okf_markdown(note, meta, body, rel_path)
-        target_file.write_text(rendered, encoding="utf-8")
-        written_files.append(str(Path(args.target_subdir) / rel_path))
-
-    print(
-        f"Filtered {len(filtered_notes)} of {len(all_notes)} notes with label '{args.label}' -> "
-        f"wrote {len(written_files)} OKF v0.3 file(s) under '{args.target_subdir}/'."
-    )
-
-    if args.commit or args.push:
-        msg = args.commit_message or f"Mirror {len(written_files)} Keep note(s) [{args.label}]"
+    print(f"{len(filtered_notes)} notes with label '{args.label}', "
+          f"{written} file(s) {'planned' if args.dry_run else 'written'}, {conflicts} conflict(s).")
+    if conflicts:
+        return 1
+    if not args.dry_run and (args.commit or args.push):
+        msg = args.commit_message or f"Mirror {written} Keep note(s) [{args.label}]"
         git_commit_and_push(args.repo_dir.resolve(), msg, push=args.push)
 
     return 0
