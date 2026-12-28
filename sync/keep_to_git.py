@@ -65,6 +65,19 @@ def extract_frontmatter_and_body(raw_text: str) -> tuple[dict[str, Any], str]:
         fm_lines[:1] = re.split(r"\s+(?=(?:title|status|path|timestamp|tags):(?:\s|$))", fm_lines[0])
     body = "\n".join(lines[end_idx + 1 :]).strip()
 
+    # The write-back command emits YAML with quoted scalars. Parse those
+    # losslessly, including escaped apostrophes, before the Keep fallback.
+    try:
+        parsed = yaml.safe_load("\n".join(fm_lines))
+    except yaml.YAMLError:
+        parsed = None
+    if isinstance(parsed, dict) and all(
+        isinstance(key, str) and (isinstance(value, str) or
+        isinstance(value, list) and all(isinstance(item, str) for item in value))
+        for key, value in parsed.items()
+    ):
+        return {key.lower(): value for key, value in parsed.items()}, body
+
     meta: dict[str, Any] = {}
     current_list_key: str | None = None
 
@@ -170,8 +183,8 @@ def resolve_target_path(
     return base_dir / norm_rel, norm_rel
 
 
-def load_notes_from_gkeepapi(email: str, master_token: str | None) -> list[KeepNote]:
-    """Read notes directly from Google Keep."""
+def connect_keep(email: str, master_token: str | None) -> Any:
+    """Authenticate and download a fresh snapshot without uploading local edits."""
     try:
         import gkeepapi  # type: ignore
     except ImportError as exc:
@@ -181,31 +194,36 @@ def load_notes_from_gkeepapi(email: str, master_token: str | None) -> list[KeepN
     if not master_token:
         raise RuntimeError("Provide --master-token or set GKEEP_MASTER_TOKEN.")
     keep.authenticate(email, master_token)
-    keep.sync()
+    return keep
 
-    notes: list[KeepNote] = []
-    for n in keep.all():
-        if n.trashed:
-            continue
-        labels = [lbl.name for lbl in n.labels.all()]
-        body = n.text or ""
-        if hasattr(n, "items") and n.items:
-            list_lines = [f"- [{'x' if it.checked else ' '}] {it.text}" for it in n.items]
-            body = (body + "\n\n" + "\n".join(list_lines)).strip()
-        notes.append(
-            KeepNote(
-                note_id=str(n.id),
-                title=str(n.title or ""),
-                text=body,
-                labels=labels,
-                archived=bool(n.archived),
-                pinned=bool(n.pinned),
-                updated_at=n.timestamps.updated.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                if getattr(n, "timestamps", None) and getattr(n.timestamps, "updated", None)
-                else None,
-            )
-        )
-    return notes
+
+def read_note(n: Any) -> KeepNote:
+    labels = [lbl.name for lbl in n.labels.all()]
+    body = n.text or ""
+    if hasattr(n, "items") and n.items:
+        list_lines = [f"- [{'x' if it.checked else ' '}] {it.text}" for it in n.items]
+        body = (body + "\n\n" + "\n".join(list_lines)).strip()
+    return KeepNote(
+        note_id=str(n.id),
+        title=str(n.title or ""),
+        text=body,
+        labels=labels,
+        archived=bool(n.archived),
+        pinned=bool(n.pinned),
+        updated_at=n.timestamps.updated.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if getattr(n, "timestamps", None) and getattr(n.timestamps, "updated", None)
+        else None,
+    )
+
+
+def load_notes_from_gkeepapi(email: str, master_token: str | None) -> list[KeepNote]:
+    keep = connect_keep(email, master_token)
+    return [read_note(n) for n in keep.all() if not n.trashed]
+
+
+def keep_digest(note: KeepNote) -> str:
+    source = dataclasses.replace(note, labels=sorted(note.labels))
+    return digest(json.dumps(dataclasses.asdict(source), sort_keys=True).encode())
 
 
 def digest(data: bytes) -> str:
@@ -241,6 +259,13 @@ def load_manifest(path: Path) -> dict[str, Snapshot]:
         return state
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"Invalid manifest: {path}") from exc
+
+
+def save_manifest(manifest: Path, state: dict[str, Snapshot]) -> None:
+    data = {"version": 1, "notes": {k: dataclasses.asdict(v) for k, v in state.items()}}
+    content = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+    if not manifest.exists() or manifest.read_bytes() != content:
+        atomic_write(manifest, content)
 
 
 def atomic_write(path: Path, content: bytes) -> None:
@@ -353,8 +378,7 @@ def export_notes(
     for key, note in sorted(incoming.items()):
         previous = state.get(key)
         article = articles.get(key)
-        source = dataclasses.replace(note, labels=sorted(note.labels))
-        keep_hash = digest(json.dumps(dataclasses.asdict(source), sort_keys=True).encode())
+        keep_hash = keep_digest(note)
         if previous:
             if not article:
                 conflict(key, f"missing Markdown article (last seen at {previous.path})")
@@ -407,10 +431,7 @@ def export_notes(
     if not dry_run and state:
         for article, target, rendered in writes:
             write_article(root, article, target, rendered)
-        data = {"version": 1, "notes": {k: dataclasses.asdict(v) for k, v in state.items()}}
-        content = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
-        if not manifest.exists() or manifest.read_bytes() != content:
-            atomic_write(manifest, content)
+        save_manifest(manifest, state)
     return len(writes), conflicts
 
 

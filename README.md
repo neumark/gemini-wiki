@@ -169,6 +169,87 @@ For an intentional removal, back up the article and remove its manifest
 entry only after it has left the Keep selection. Avoid running two exports
 at once. There is no automatic write-back to Keep.
 
+## Organize the wiki
+
+Update the environment with `./setup.sh --venv-only` and finish the
+[existing wiki migration](#upgrade-an-existing-wiki) first. Use the
+[organizer skill](skills/okf-wiki-organizer/SKILL.md) with a coding agent
+that has access to the private checkout. Refresh the
+[curator skill](skills/okf-wiki-curator/SKILL.md) in Gemini Web so it can
+follow related articles by searching labeled notes for their titles.
+
+For example, ask the organizer to connect the home maintenance articles,
+repair references to moved pages and propose a topic overview. Run the
+local checker before and after editing. It works without Keep credentials.
+
+```bash
+venv/bin/python sync/wiki_links.py --graph
+```
+
+The graph lists outgoing links, duplicate titles and pages without incoming
+links. The last two are suggestions for review. Missing relative Markdown
+targets, links outside the wiki, duplicate IDs and stale frontmatter paths
+fail validation. Use relative `.md` paths and exact article titles. The
+checker handles CommonMark inline and reference links and ignores code
+examples. It checks files, not heading fragments, external URLs or images.
+
+## Publish reviewed changes to Keep
+
+The scheduled exporter still runs only from Keep to Git. Write-back is
+manual and operates on **working tree files**, including uncommitted edits.
+Use a private terminal because the preview includes note text. Avoid editing
+Keep or running the scheduled exporter during write-back.
+
+1. Run the exporter and resolve any conflicts before organizing. Keep the
+   same account, label and target directory in both directions.
+2. Review your edits, including new files. When moving a page, update its
+   `path` and all affected links. Keep the original `keep_id`.
+3. Check status and preview the full batch. Both commands read live Keep.
+   Only explicitly listed new files can become new notes. Repeat `--create`
+   for each new overview, or omit it when updating existing articles.
+   If a published article links to a new page, include that page in the
+   batch so the link will also resolve in Keep.
+
+```bash
+venv/bin/python sync/status.py
+venv/bin/python sync/git_to_keep.py --dry-run --create home/overview.md
+```
+
+4. Review the title and body diffs. Copy the printed plan ID and use the
+   same options when applying. `--expect-plan` rejects a different batch.
+   Without `--apply`, the command only previews.
+
+```bash
+venv/bin/python sync/git_to_keep.py --apply --expect-plan PLAN_ID --create home/overview.md
+venv/bin/python sync/status.py
+git status --short -- wiki/
+git diff -- wiki/
+```
+
+5. Commit the updated articles, newly assigned IDs and `wiki/.okf-sync.json`
+   together. An unchanged round trip should leave no pending updates.
+
+The command updates text notes by ID under the selected label. It copies
+the OKF title to the Keep title and sends the frontmatter and body without
+`keep_id`. Use lowercase metadata keys, string values, a quoted ISO timestamp
+and lists of strings for tags. Native labels, archive state and pins are
+independent of OKF metadata. An overview needs a unique title, an actual
+wiki-relative `path`, `type`, `timestamp` and `tags`. Omit its ID.
+
+Missing notes, unexported Keep changes, local checklist edits and validation
+errors stop the batch before upload. The command never deletes notes. Review
+merges and splits individually. Keep a superseded article with a link to
+its replacement when readers might still search for the old title.
+
+Keep has no transaction covering all notes and Git. The command downloads
+the notes again after upload and verifies their titles and text before
+saving IDs and hashes. If an upload or verification fails, inspect Keep
+before retrying. Run `venv/bin/python sync/keep_to_git.py --dry-run` to
+identify new IDs and conflicts. If a new note reached Keep, match it using
+the migration procedure instead of creating it again. For an existing
+article, save a copy of local work and reconcile both versions as described
+under incremental export.
+
 ## Read the wiki
 
 After pushing to your private repository, replace `OWNER`, `REPOSITORY`, and
