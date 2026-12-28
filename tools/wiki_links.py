@@ -1,4 +1,4 @@
-"""Audit the local wiki's Markdown article links without contacting Keep."""
+"""Audit the local wiki's Markdown article links."""
 
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ class ArticleLoader(yaml.SafeLoader):
 def split_article(content: bytes) -> tuple[dict, str]:
     match = HEADER.match(content)
     if not match:
+        if content.startswith((b"---\n", b"---\r\n")):
+            raise ValueError("Missing closing frontmatter delimiter")
         return {}, content.decode()
     fields = yaml.load(match[1], Loader=ArticleLoader)
     if not isinstance(fields, dict):
@@ -45,13 +47,12 @@ def links(body: str):
                 yield child.attrGet("href")
 
 
-def audit(root: Path, *, graph: bool = False, published: set[str] | None = None) -> list[str]:
+def audit(root: Path, *, graph: bool = False) -> list[str]:
     if not root.is_dir():
         raise ValueError(f"No wiki directory at {root}")
     errors = []
     outgoing = {}
     titles = defaultdict(list)
-    ids = {}
     for path in sorted(root.rglob("*.md")):
         name = path.relative_to(root).as_posix()
         if path.is_symlink() or not path.is_file():
@@ -64,11 +65,6 @@ def audit(root: Path, *, graph: bool = False, published: set[str] | None = None)
             continue
         if "path" in fields and fields["path"] != name:
             errors.append(f"{name}: update frontmatter path to {name}")
-        if "keep_id" in fields:
-            key = str(fields["keep_id"])
-            if key in ids:
-                errors.append(f"{name}: duplicate keep_id with {ids[key]}")
-            ids[key] = name
         title = str(fields.get("title", path.stem))
         titles[title.casefold()].append(name)
         targets = set()
@@ -91,8 +87,6 @@ def audit(root: Path, *, graph: bool = False, published: set[str] | None = None)
         for target in sorted(targets):
             if target not in outgoing:
                 errors.append(f"{name}: missing article {target}")
-            elif published is not None and name in published and target not in published:
-                errors.append(f"{name}: {target} is absent from Keep. Migrate it or include --create {target}")
             elif target != name:
                 incoming.add(target)
     for name in sorted(outgoing.keys() - incoming):

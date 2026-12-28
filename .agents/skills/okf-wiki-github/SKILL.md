@@ -4,15 +4,15 @@ description: >-
   Saves, updates and retrieves OKF Markdown articles in the attached GitHub
   wiki. Use when asked to remember something, save to the wiki, update a
   previous entry, recall a decision, or answer questions about personal
-  recipes, projects, plans or past discussions. Skip Google Keep operations
-  and unrelated coding tasks.
+  recipes, projects, plans or past discussions. Use okf-wiki-organizer for
+  reorganizing collections of articles.
 ---
 
 # OKF wiki on GitHub
 
 Use the attached repository's `wiki/` directory as persistent memory across
 Antigravity sessions. Work directly with Open Knowledge Format (OKF) v0.3
-Markdown. This skill needs no Keep connection or synchronization commands.
+Markdown. The selected GitHub branch is the source of truth.
 
 ## Choose the action
 
@@ -60,9 +60,8 @@ Markdown. This skill needs no Keep connection or synchronization commands.
 - Check the working tree and read the complete target before editing.
   Resolve ambiguous matches with the user when choosing incorrectly could
   change a different subject. Preserve unrelated edits, history, sources,
-  unknown metadata and any existing `keep_id`. Keep the existing path on
-  routine updates. Never invent or copy a Keep ID, edit a sync manifest,
-  modify bundle files, or run a Keep exporter or publisher.
+  and unknown metadata. Use the existing path on routine updates. Leave
+  the homepage and bundle settings unchanged.
 - For a new topic, use an existing topical directory and a short lowercase
   hyphenated `.md` filename. Verify the path is unused. If the same fact
   is already recorded, report the existing article without a redundant edit.
