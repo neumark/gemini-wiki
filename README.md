@@ -111,16 +111,63 @@ git status --short -- wiki/
 git diff -- wiki/
 ```
 
-Each note's `path` field is relative to `wiki/`. Without a path, the exporter
-derives a filename from the title under `notes/` or `archive/`. Renaming a
-note, changing its path, or removing its label can leave old files behind.
-Check for stale files and inspect new files separately before committing.
-The default command leaves committing and pushing to you. The optional
-`--commit` and `--push` flags stage all changes in the checkout, including
-unrelated files. Check your remote and working tree before using them.
+Commit `wiki/.okf-sync.json` together with the Markdown in your **private**
+repository. The manifest contains Keep IDs, paths and hashes. Each `.md`
+article carries its Keep ID in the `keep_id` frontmatter field. Keep that
+field intact when moving or editing an article. The exporter only reads Keep.
 
-When you're finished, run `unset GKEEP_MASTER_TOKEN` to clear the token
+Use `--dry-run` to preview a run without writing files or committing. The
+optional `--commit` and `--push` flags stage all changes in the checkout,
+including unrelated files. Check your remote and working tree before using
+them. When you're finished, run `unset GKEEP_MASTER_TOKEN` to clear the token
 from the current shell.
+
+### Upgrade an existing wiki
+
+1. Save your current work in Git and pause scheduled exports during review.
+   Run `venv/bin/python sync/keep_to_git.py --dry-run` with the same account,
+   label and target directory used for earlier exports.
+2. Review the proposed migrations. A unique byte-for-byte match to the old
+   exporter output gets a `keep_id` in place, even if the file has moved.
+   The exporter checks both the original filename and the old collision suffix.
+3. For an edited or ambiguous article, compare it with Keep. Add the matching
+   ID from the conflict report as the first field after the opening `---`,
+   for example `keep_id: '18f3a2b4567.abcdef1234567890'`. Use each ID once.
+   The exporter indexes the file without rewriting it. Differences from the
+   current Keep rendering remain protected as local changes.
+4. While unmatched legacy articles remain, the exporter defers creating
+   unknown notes to avoid duplicates. If a note really is new, pass
+   `--allow-new ID` for that note only (repeatable). This cannot overwrite
+   an existing file. Legacy detection looks for Markdown frontmatter with
+   `path` or all three of `type`, `title` and `timestamp`. Manually identify
+   any moved articles whose headers were removed before running the export.
+5. Repeat the preview, then run the same command without `--dry-run`.
+   Inspect the diff and new files, commit the articles and manifest together,
+   and resume scheduled exports. A repeat run should write zero articles.
+
+### How incremental export works
+
+Every run fetches the selected notes and scans Markdown under the target
+directory. The exporter compares Keep data, Markdown bytes and actual file
+locations against the last successful export for each ID.
+
+| Change | Result |
+| --- | --- |
+| New note | Use its `path` relative to `wiki/`, or a title slug under `notes/` or `archive/`. |
+| No change | Leave the file untouched. |
+| Keep only | Update the article, moving it if the source path changed. |
+| Git only | Preserve the edit or move, even after a Git commit. |
+| Both sides | Report a conflict and keep the previous baseline. |
+| Tracked file or selected Keep note missing | Report a conflict without recreating or deleting anything. |
+
+Conflicts return exit code 1 and prevent automatic commit and push. Other
+safe changes can still be written. Review the reported IDs and paths.
+Restore an accidentally removed file or Keep label and rerun. For edits
+on both sides, save the local version, restore the last exported Markdown
+and path from Git, rerun the exporter, then merge your local edits back.
+For an intentional removal, back up the article and remove its manifest
+entry only after it has left the Keep selection. Avoid running two exports
+at once. There is no automatic write-back to Keep.
 
 ## Read the wiki
 
