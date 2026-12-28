@@ -1,8 +1,39 @@
 # Gemini OKF Wiki
 
-Gemini saves wiki entries as Google Keep notes labeled `okf-wiki`. A Python
-exporter copies those notes into `wiki/` as Open Knowledge Format (OKF) v0.3
-Markdown files. Git tracks the changes, and immediately.run displays the wiki.
+Store Open Knowledge Format (OKF) v0.3 Markdown articles under `wiki/` and
+read them with immediately.run. Choose one workflow for your private wiki.
+
+- [Antigravity Web and GitHub](#use-antigravity-web-with-github) saves and
+  retrieves articles directly in the repository.
+- [Gemini and Google Keep](#set-up-gemini-and-google-keep) uses labeled
+  Keep notes and a Python exporter.
+
+## Use Antigravity Web with GitHub
+
+1. Use a **private** GitHub copy of this repository. For an existing private
+   wiki, copy the [GitHub curator skill](.agents/skills/okf-wiki-github/SKILL.md)
+   to `.agents/skills/okf-wiki-github/SKILL.md` and commit it on the branch
+   you use for the wiki.
+2. In [Antigravity Web](https://antigravity.google.com/), start a remote
+   conversation and select that repository and branch. Antigravity
+   [loads repository skills automatically](https://antigravity.google/docs/skills/).
+3. Type `/okf-wiki-github` to invoke the skill directly or ask a wiki
+   question. Try the following prompts in order.
+
+   - “Save to our wiki that we chose cork flooring for the study because it reduces noise.”
+   - “Update the study flooring decision with the installation date of 12 March 2027.”
+   - “What flooring did we choose for the study, and why? Cite the article.”
+
+4. Check the reported branch and commit. If the changes are local, commit
+   and push them from **Review**. To test recall, start a new conversation
+   on a branch containing the saved article and ask the last question again.
+
+This workflow needs no Google Keep account, Python setup or scheduled job.
+Skip the Keep sections and go to [Read the wiki](#read-the-wiki). If switching
+an existing wiki, pause its [scheduled exports](#scheduled-exports) first.
+Existing articles remain readable. New GitHub articles have no `keep_id`,
+so a running Keep exporter may treat them as unmatched legacy articles
+and defer new imports. GitHub edits do not automatically reach Gemini Web.
 
 ## Set up Gemini and Google Keep
 
