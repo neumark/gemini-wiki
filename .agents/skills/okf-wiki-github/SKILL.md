@@ -61,7 +61,7 @@ Markdown. The selected GitHub branch is the source of truth.
   Resolve ambiguous matches with the user when choosing incorrectly could
   change a different subject. Preserve unrelated edits, history, sources,
   and unknown metadata. Use the existing path on routine updates. Leave
-  the homepage and bundle settings unchanged.
+  the homepage, `wiki/index.md` and bundle settings unchanged.
 - For a new topic, use an existing topical directory and a short lowercase
   hyphenated `.md` filename. Verify the path is unused. If the same fact
   is already recorded, report the existing article without a redundant edit.
