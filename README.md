@@ -2,7 +2,7 @@
 
 Antigravity reads and writes Open Knowledge Format (OKF) v0.3 Markdown
 articles in `wiki/` on GitHub. A new session can use any changes pushed to
-its selected branch. Both skills work without Python or a scheduled job.
+its selected branch. Both skills work without extra tools or a scheduled job.
 
 ## Get started in Antigravity Web
 
@@ -35,24 +35,23 @@ marked `# gemini-wiki-keep` using `crontab -e` on the machine that runs it.
 Updating the repository leaves local jobs, credentials and remote notes
 untouched. The skills only use the Markdown files.
 
-## Optional link audit
+## Check links and move pages
 
-The organizer can inspect links with repository search. For a repeatable
-audit, run these commands from the repository root with Python 3.10 or later.
+[Widger](https://github.com/immediately-run/widger) checks the wiki on every
+pull request and every push to `main`. To run it yourself, use Node.js 22.18
+or later in the repository root.
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python tools/wiki_links.py --graph
-.venv/bin/python -m unittest discover -s tools
+npx --yes @immediately-run/widger@1.0.0-rc.3 check
+npx --yes @immediately-run/widger@1.0.0-rc.3 move wiki/old.md wiki/home/new.md
+npx --yes @immediately-run/widger@1.0.0-rc.3 set wiki/home/new.md path=home/new.md
 ```
 
-The graph lists outgoing article links. Duplicate titles and articles
-without incoming links are suggestions for review. Broken relative article
-links, links outside the wiki, invalid YAML and stale `path` fields return
-a nonzero exit code. Use relative `.md` links and set `path` relative to
-`wiki/`. The checker skips external URLs, image destinations, code examples
-and heading fragment validation.
+`check` fails on broken links and invalid YAML, and warns about missing
+headings. It skips external URLs and code examples. `move` corrects every link
+to the page and from it. It leaves the `path` field alone, so `set` updates
+that. The settings are in [`.widger/config.json`](.widger/config.json), and
+[`wiki/index.md`](wiki/index.md) marks `wiki/` as an OKF knowledge base.
 
 ## Read the wiki
 
